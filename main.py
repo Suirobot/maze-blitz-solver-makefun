@@ -13,10 +13,17 @@ one.  The maze is stored as a flat byte string with a one-cell wall border
 around it, which means neighbour lookups (p-1, p+1, p-W, p+W) never need
 bounds checks -- stepping off the real maze just lands on border wall.
 
-Distances from both ends live in a single list: a cell reached from S at
-depth d stores d+1, a cell reached from E at depth d stores -(d+1), walls
-store a large sentinel and untouched open cells store 0.  The sign tells us
-which search owns a cell and the magnitude gives its exact BFS depth.
+Distances from both ends live in a single list: untouched open cells store
+0, walls store 1, a cell reached from S at depth d stores d+2 and a cell
+reached from E at depth d stores -(d+2).  The sign tells us which search
+owns a cell and the magnitude gives its exact BFS depth.  Keeping the wall
+marker at 1 (instead of a large sentinel) lets the initial list be built
+entirely in C: bytes.translate maps '#' to 1 and everything else to 0, and
+list() on the translated bytes yields the starting distances.  That
+replaces a Python-level list comprehension over every cell, which used to
+cost a noticeable share of the runtime on large batches.  The BFS inner
+loop is likewise unrolled over the four neighbours instead of building a
+tuple of neighbour indices for every frontier cell.
 
 Exactness of the stopping rule: we finish expanding the whole layer in
 which the two searches first touch and keep the smallest meeting length
@@ -34,8 +41,11 @@ first contact, mid-layer, can overshoot by one.)
 import os
 import sys
 
-WALL = 1 << 30          # sentinel stored in the distance list for walls
+WALL = 1 << 30          # "no meeting yet" sentinel for the best candidate
 HASH = 35               # ord('#')
+# Translation table for building the initial distance list in C (see the
+# module docstring): '#' -> 1 (wall), every other byte -> 0 (open).
+TO_DIST = bytes(1 if i == HASH else 0 for i in range(256))
 
 
 def shortest_path(rows, n_rows, n_cols):
@@ -62,10 +72,11 @@ def shortest_path(rows, n_rows, n_cols):
     if start == exit_:
         return 0
 
-    # One signed distance list for both searches (see module docstring).
-    dist = [WALL if b == HASH else 0 for b in grid]
-    dist[start] = 1                          # depth 0 from S, stored +1
-    dist[exit_] = -1                         # depth 0 from E, stored -1
+    # One signed distance list for both searches (see module docstring),
+    # built in C via translate + list() instead of a per-cell Python loop.
+    dist = list(grid.translate(TO_DIST))
+    dist[start] = 2                          # depth 0 from S, stored +(0+2)
+    dist[exit_] = -2                         # depth 0 from E, stored -(0+2)
 
     frontier_s = [start]
     frontier_e = [exit_]
@@ -75,45 +86,105 @@ def shortest_path(rows, n_rows, n_cols):
 
     while frontier_s and frontier_e:
         if len(frontier_s) <= len(frontier_e):
-            # Grow the S side by one full layer.
+            # Grow the S side by one full layer.  The four neighbours are
+            # unrolled (no per-cell tuple) since this is the hot loop.
+            # A neighbour with v < 0 is owned by the E search at exact
+            # depth -v-2, so meeting it gives a path of depth_s + (-v-2).
             depth_s += 1
-            mark = depth_s + 1               # value stored for new cells
-            best = -1
+            mark = depth_s + 2               # value stored for new cells
+            best = WALL
             nxt = []
             append = nxt.append
+            d = dist
             for p in frontier_s:
-                for nb in (p - w, p + w, p - 1, p + 1):
-                    v = dist[nb]
-                    if v == 0:
-                        dist[nb] = mark
-                        append(nb)
-                    elif v < 0:
-                        # Touched a cell owned by the E search: its exact
-                        # depth from E is -v-1.
-                        cand = depth_s - v - 1
-                        if best < 0 or cand < best:
-                            best = cand
-            if best >= 0:
+                nb = p - w
+                v = d[nb]
+                if v == 0:
+                    d[nb] = mark
+                    append(nb)
+                elif v < 0:
+                    cand = depth_s - v - 2
+                    if cand < best:
+                        best = cand
+                nb = p + w
+                v = d[nb]
+                if v == 0:
+                    d[nb] = mark
+                    append(nb)
+                elif v < 0:
+                    cand = depth_s - v - 2
+                    if cand < best:
+                        best = cand
+                nb = p - 1
+                v = d[nb]
+                if v == 0:
+                    d[nb] = mark
+                    append(nb)
+                elif v < 0:
+                    cand = depth_s - v - 2
+                    if cand < best:
+                        best = cand
+                nb = p + 1
+                v = d[nb]
+                if v == 0:
+                    d[nb] = mark
+                    append(nb)
+                elif v < 0:
+                    cand = depth_s - v - 2
+                    if cand < best:
+                        best = cand
+            if best < WALL:
                 return best
             frontier_s = nxt
         else:
-            # Grow the E side by one full layer (mirror image).
+            # Grow the E side by one full layer (mirror image, unrolled).
+            # A neighbour with v > 1 is owned by the S search at exact
+            # depth v-2 (v == 1 is a wall), so meeting it gives a path of
+            # depth_e + (v-2).
             depth_e += 1
-            mark = -(depth_e + 1)
-            best = -1
+            mark = -(depth_e + 2)
+            best = WALL
             nxt = []
             append = nxt.append
+            d = dist
             for p in frontier_e:
-                for nb in (p - w, p + w, p - 1, p + 1):
-                    v = dist[nb]
-                    if v == 0:
-                        dist[nb] = mark
-                        append(nb)
-                    elif 0 < v < WALL:
-                        cand = depth_e + v - 1
-                        if best < 0 or cand < best:
-                            best = cand
-            if best >= 0:
+                nb = p - w
+                v = d[nb]
+                if v == 0:
+                    d[nb] = mark
+                    append(nb)
+                elif v > 1:
+                    cand = depth_e + v - 2
+                    if cand < best:
+                        best = cand
+                nb = p + w
+                v = d[nb]
+                if v == 0:
+                    d[nb] = mark
+                    append(nb)
+                elif v > 1:
+                    cand = depth_e + v - 2
+                    if cand < best:
+                        best = cand
+                nb = p - 1
+                v = d[nb]
+                if v == 0:
+                    d[nb] = mark
+                    append(nb)
+                elif v > 1:
+                    cand = depth_e + v - 2
+                    if cand < best:
+                        best = cand
+                nb = p + 1
+                v = d[nb]
+                if v == 0:
+                    d[nb] = mark
+                    append(nb)
+                elif v > 1:
+                    cand = depth_e + v - 2
+                    if cand < best:
+                        best = cand
+            if best < WALL:
                 return best
             frontier_e = nxt
 
@@ -138,7 +209,10 @@ def solve(data):
         rows = tokens[pos:pos + n_rows]
         pos += n_rows
         # Defensive: pad/truncate malformed rows so indexing stays safe.
-        rows = [row[:n_cols].ljust(n_cols, b"#") for row in rows]
+        # Well-formed rows (the normal case) are kept as-is, without the
+        # copy a slice would make for every row of every maze.
+        rows = [row if len(row) == n_cols
+                else row[:n_cols].ljust(n_cols, b"#") for row in rows]
         while len(rows) < n_rows:
             rows.append(b"#" * n_cols)
         answers.append(str(shortest_path(rows, n_rows, n_cols)))
